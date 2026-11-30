@@ -264,6 +264,9 @@ pub struct State {
     allow_ime: bool,
     ime_reset: ime_reset::ResetBridge<winit::window::WindowId>,
 
+    /// Whether the last IME event egui was given leaves a composition open (a non-empty preedit).
+    ime_composing: bool,
+
     /// See [`Self::set_clipboard_shortcuts`].
     clipboard_shortcuts: bool,
 
@@ -657,6 +660,7 @@ impl State {
 
             allow_ime: false,
             ime_reset: Default::default(),
+            ime_composing: false,
             clipboard_shortcuts: true,
             ime_cursor_rect_px: None,
             old_ime_purpose: egui::IMEPurpose::Normal,
@@ -2666,6 +2670,7 @@ impl State {
                 // Enabling re-applies winit's cached snapshot, so our cache stays authoritative.
             }
             winit::event::Ime::Disabled => {
+                self.ime_composing = composing_after(ime);
                 // A disable is the one lifecycle boundary that can drop winit's cached text
                 // without a platform-output pass of ours (for example an external
                 // `set_ime_allowed(false)`). Only invalidate the cache here; never call
@@ -2711,6 +2716,7 @@ impl State {
                     None => None,
                 };
 
+                self.ime_composing = composing_after(ime);
                 self.egui_input
                     .events
                     .push(egui::Event::Ime(egui::ImeEvent::Preedit {
@@ -2719,6 +2725,7 @@ impl State {
                     }));
             }
             winit::event::Ime::Commit(text) => {
+                self.ime_composing = composing_after(ime);
                 self.egui_input
                     .events
                     .push(egui::Event::Ime(egui::ImeEvent::Commit(text.clone())));
@@ -3482,12 +3489,11 @@ impl State {
         let reset_request =
             self.ime_reset
                 .prepare(window.id(), self.viewport_id, ime.as_ref(), self.allow_ime);
-        let stock_interrupt = reset_request.is_none()
-            && self.allow_ime
-            && !is_toggling_ime
-            && ime
-                .as_ref()
-                .is_some_and(|ime| ime.should_interrupt_composition && ime.reset_request.is_none());
+        let stock_interrupt = stock_interrupt_wanted(
+            reset_request.is_none() && self.allow_ime && !is_toggling_ime,
+            self.ime_composing,
+            ime.as_ref(),
+        );
         if reset_request.is_some() || stock_interrupt {
             if let Some(request) = reset_request {
                 window.reset_ime_with_request(request.as_u64());
@@ -5212,6 +5218,79 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
         WindowEvent::ThemeChanged { .. } => "WindowEvent::ThemeChanged",
         WindowEvent::Occluded { .. } => "WindowEvent::Occluded",
         WindowEvent::PanGesture { .. } => "WindowEvent::PanGesture",
+    }
+}
+
+/// Whether a composition is open after `ime`: a non-empty preedit opens or continues one; a commit,
+/// an empty preedit and a disable end it (a context that was just enabled has none).
+fn composing_after(ime: &winit::event::Ime) -> bool {
+    match ime {
+        winit::event::Ime::Preedit(text, _) => !text.is_empty(),
+        winit::event::Ime::Commit(_) | winit::event::Ime::Disabled | winit::event::Ime::Enabled => {
+            false
+        }
+    }
+}
+
+/// Whether to carry out egui's untokened composition interrupt (disable and re-enable IME), when
+/// `untokened` (IME stays allowed, isn't being toggled, and no tokened reset was prepared).
+///
+/// An interrupt with nothing composed has nothing to interrupt. Carrying it out disables and
+/// re-enables the native context: a composition the user started since (the next word, typed while
+/// focus moves to the field that takes over) is dropped, and on X11 the context's unfocus waits on
+/// an input method that may still be busy with the key that moved the focus.
+fn stock_interrupt_wanted(
+    untokened: bool,
+    composing: bool,
+    ime: Option<&egui::output::IMEOutput>,
+) -> bool {
+    untokened
+        && composing
+        && ime.is_some_and(|ime| ime.should_interrupt_composition && ime.reset_request.is_none())
+}
+
+#[cfg(test)]
+mod stock_interrupt_tests {
+    use super::{composing_after, stock_interrupt_wanted};
+
+    fn interrupting() -> egui::output::IMEOutput {
+        let mut ime = egui::output::IMEOutput::new(
+            egui::Id::unique("editor"),
+            1,
+            egui::IMEPurpose::Normal,
+            egui::Rect::ZERO,
+            egui::Rect::ZERO,
+        );
+        ime.should_interrupt_composition = true;
+        ime
+    }
+
+    #[test]
+    fn an_interrupt_with_a_composition_open_is_carried_out() {
+        assert!(stock_interrupt_wanted(true, true, Some(&interrupting())));
+    }
+
+    #[test]
+    fn an_interrupt_with_nothing_composed_is_skipped() {
+        assert!(!stock_interrupt_wanted(true, false, Some(&interrupting())));
+    }
+
+    #[test]
+    fn nothing_without_an_untokened_interrupt_request() {
+        assert!(!stock_interrupt_wanted(false, true, Some(&interrupting())));
+        assert!(!stock_interrupt_wanted(true, true, None));
+        let mut quiet = interrupting();
+        quiet.should_interrupt_composition = false;
+        assert!(!stock_interrupt_wanted(true, true, Some(&quiet)));
+    }
+
+    #[test]
+    fn a_composition_is_open_after_a_non_empty_preedit_only() {
+        use winit::event::Ime;
+        assert!(composing_after(&Ime::Preedit("viê".into(), Some((0, 4)))));
+        assert!(!composing_after(&Ime::Preedit(String::new(), None)));
+        assert!(!composing_after(&Ime::Commit("việt".into())));
+        assert!(!composing_after(&Ime::Disabled));
     }
 }
 
