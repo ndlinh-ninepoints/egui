@@ -5342,7 +5342,7 @@ mod stock_interrupt_tests {
     }
 
     #[test]
-    fn nothing_is_open_after_a_commit_an_empty_preedit_or_a_disable() {
+    fn nothing_is_open_after_a_commit_an_empty_preedit_a_disable_or_an_enable() {
         for end in [
             Ime::Commit("việt".into()),
             Ime::Preedit(String::new(), None),
@@ -5351,9 +5351,12 @@ mod stock_interrupt_tests {
         ] {
             let mut c = ImeComposition::default();
             c.on_ime(&Ime::Preedit("viê".into(), Some((0, 4))));
-            assert!(!c.nothing_open(), "a preedit is open");
+            assert!(
+                !c.nothing_open(),
+                "an open preedit counts as nothing composed"
+            );
             c.on_ime(&end);
-            assert!(c.nothing_open(), "{end:?} leaves a composition open");
+            assert!(c.nothing_open(), "{end:?} leaves the composition open");
         }
     }
 
