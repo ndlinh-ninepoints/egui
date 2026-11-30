@@ -264,6 +264,9 @@ pub struct State {
     allow_ime: bool,
     ime_reset: ime_reset::ResetBridge<winit::window::WindowId>,
 
+    /// Whether the last IME event egui was given leaves a composition open (a non-empty preedit).
+    ime_composing: bool,
+
     /// See [`Self::set_clipboard_shortcuts`].
     clipboard_shortcuts: bool,
 
@@ -654,6 +657,7 @@ impl State {
 
             allow_ime: false,
             ime_reset: Default::default(),
+            ime_composing: false,
             clipboard_shortcuts: true,
             ime_cursor_rect_px: None,
             old_ime_purpose: egui::IMEPurpose::Normal,
@@ -2663,6 +2667,7 @@ impl State {
                 // Enabling re-applies winit's cached snapshot, so our cache stays authoritative.
             }
             winit::event::Ime::Disabled => {
+                self.ime_composing = false;
                 // A disable is the one lifecycle boundary that can drop winit's cached text
                 // without a platform-output pass of ours (for example an external
                 // `set_ime_allowed(false)`). Only invalidate the cache here; never call
@@ -2708,6 +2713,7 @@ impl State {
                     None => None,
                 };
 
+                self.ime_composing = !text.is_empty();
                 self.egui_input
                     .events
                     .push(egui::Event::Ime(egui::ImeEvent::Preedit {
@@ -2716,6 +2722,7 @@ impl State {
                     }));
             }
             winit::event::Ime::Commit(text) => {
+                self.ime_composing = false;
                 self.egui_input
                     .events
                     .push(egui::Event::Ime(egui::ImeEvent::Commit(text.clone())));
@@ -3453,9 +3460,15 @@ impl State {
         let reset_request =
             self.ime_reset
                 .prepare(window.id(), self.viewport_id, ime.as_ref(), self.allow_ime);
+        // An untokened interruption with nothing composed has nothing to interrupt. Carrying it
+        // out disables and re-enables the native context: a composition the user started since
+        // (the next word, typed while focus moves to the field that takes over) is dropped, and
+        // on X11 the context's unfocus waits on an input method that may still be busy with the
+        // key that moved the focus.
         let stock_interrupt = reset_request.is_none()
             && self.allow_ime
             && !is_toggling_ime
+            && self.ime_composing
             && ime
                 .as_ref()
                 .is_some_and(|ime| ime.should_interrupt_composition && ime.reset_request.is_none());
