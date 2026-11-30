@@ -264,8 +264,8 @@ pub struct State {
     allow_ime: bool,
     ime_reset: ime_reset::ResetBridge<winit::window::WindowId>,
 
-    /// Whether the last IME event egui was given leaves a composition open (a non-empty preedit).
-    ime_composing: bool,
+    /// What the window's input method has shown of its compositions (see [`ImeComposition`]).
+    ime_composition: ImeComposition,
 
     /// See [`Self::set_clipboard_shortcuts`].
     clipboard_shortcuts: bool,
@@ -660,7 +660,7 @@ impl State {
 
             allow_ime: false,
             ime_reset: Default::default(),
-            ime_composing: false,
+            ime_composition: ImeComposition::default(),
             clipboard_shortcuts: true,
             ime_cursor_rect_px: None,
             old_ime_purpose: egui::IMEPurpose::Normal,
@@ -2417,6 +2417,7 @@ impl State {
                     &mut self.ime_cursor_rect_px,
                     &mut self.old_ime_purpose,
                 );
+                self.ime_composition = ImeComposition::default();
                 #[cfg(all(
                     feature = "wayland",
                     unix,
@@ -2661,6 +2662,7 @@ impl State {
         //     }
         // }
 
+        self.ime_composition.on_ime(ime);
         match ime {
             // [`winit::event::Ime::Enabled`] means different things in X11 and
             // Wayland, but it does not affect event forwarding. Only the Wayland cache
@@ -2670,7 +2672,6 @@ impl State {
                 // Enabling re-applies winit's cached snapshot, so our cache stays authoritative.
             }
             winit::event::Ime::Disabled => {
-                self.ime_composing = composing_after(ime);
                 // A disable is the one lifecycle boundary that can drop winit's cached text
                 // without a platform-output pass of ours (for example an external
                 // `set_ime_allowed(false)`). Only invalidate the cache here; never call
@@ -2716,7 +2717,6 @@ impl State {
                     None => None,
                 };
 
-                self.ime_composing = composing_after(ime);
                 self.egui_input
                     .events
                     .push(egui::Event::Ime(egui::ImeEvent::Preedit {
@@ -2725,7 +2725,6 @@ impl State {
                     }));
             }
             winit::event::Ime::Commit(text) => {
-                self.ime_composing = composing_after(ime);
                 self.egui_input
                     .events
                     .push(egui::Event::Ime(egui::ImeEvent::Commit(text.clone())));
@@ -3491,7 +3490,7 @@ impl State {
                 .prepare(window.id(), self.viewport_id, ime.as_ref(), self.allow_ime);
         let stock_interrupt = stock_interrupt_wanted(
             reset_request.is_none() && self.allow_ime && !is_toggling_ime,
-            self.ime_composing,
+            is_x11_window(window) && self.ime_composition.nothing_open(),
             ime.as_ref(),
         );
         if reset_request.is_some() || stock_interrupt {
@@ -5221,37 +5220,99 @@ pub fn short_window_event_description(event: &winit::event::WindowEvent) -> &'st
     }
 }
 
-/// Whether a composition is open after `ime`: a non-empty preedit opens or continues one; a commit,
-/// an empty preedit and a disable end it (a context that was just enabled has none).
-fn composing_after(ime: &winit::event::Ime) -> bool {
-    match ime {
-        winit::event::Ime::Preedit(text, _) => !text.is_empty(),
-        winit::event::Ime::Commit(_) | winit::event::Ime::Disabled | winit::event::Ime::Enabled => {
-            false
+/// What a window's input method has shown of its compositions, as egui was told.
+#[derive(Clone, Copy, Debug, Default)]
+struct ImeComposition {
+    /// The input method shows its compositions as preedits. One that composes out of sight (an
+    /// XIM context without preedit callbacks, a surrounding-text input method) never sends one,
+    /// so whether something is composed can't be told from the events.
+    shows_preedit: bool,
+
+    /// The last event left a composition open: a non-empty preedit, not yet committed, cleared or
+    /// disabled.
+    open: bool,
+}
+
+impl ImeComposition {
+    fn on_ime(&mut self, ime: &winit::event::Ime) {
+        match ime {
+            winit::event::Ime::Preedit(text, _) => {
+                self.open = !text.is_empty();
+                self.shows_preedit |= self.open;
+            }
+            winit::event::Ime::Commit(_)
+            | winit::event::Ime::Disabled
+            | winit::event::Ime::Enabled => self.open = false,
         }
     }
+
+    /// Whether nothing is composed, as far as can be known.
+    fn nothing_open(&self) -> bool {
+        self.shows_preedit && !self.open
+    }
+}
+
+/// An X11 window: where an interrupt with nothing composed does harm (see
+/// [`stock_interrupt_wanted`]).
+#[cfg(all(
+    feature = "x11",
+    feature = "wayland",
+    unix,
+    not(target_vendor = "apple"),
+    not(target_os = "android"),
+    not(target_os = "emscripten"),
+    not(target_os = "redox"),
+))]
+fn is_x11_window(window: &Window) -> bool {
+    !ime_surrounding::is_wayland_window(window)
+}
+
+#[cfg(all(
+    feature = "x11",
+    not(feature = "wayland"),
+    unix,
+    not(target_vendor = "apple"),
+    not(target_os = "android"),
+    not(target_os = "emscripten"),
+    not(target_os = "redox"),
+))]
+fn is_x11_window(_window: &Window) -> bool {
+    true
+}
+
+#[cfg(not(all(
+    feature = "x11",
+    unix,
+    not(target_vendor = "apple"),
+    not(target_os = "android"),
+    not(target_os = "emscripten"),
+    not(target_os = "redox"),
+)))]
+fn is_x11_window(_window: &Window) -> bool {
+    false
 }
 
 /// Whether to carry out egui's untokened composition interrupt (disable and re-enable IME), when
 /// `untokened` (IME stays allowed, isn't being toggled, and no tokened reset was prepared).
 ///
-/// An interrupt with nothing composed has nothing to interrupt. Carrying it out disables and
-/// re-enables the native context: a composition the user started since (the next word, typed while
-/// focus moves to the field that takes over) is dropped, and on X11 the context's unfocus waits on
-/// an input method that may still be busy with the key that moved the focus.
+/// On X11, an interrupt when `nothing_to_interrupt` is skipped. Carrying it out unfocuses and
+/// refocuses the input context: a composition the user started since (the next word, typed while
+/// focus moves to the field that takes over) is dropped, and `XUnsetICFocus` waits on an input
+/// method that may still be busy with the key that moved the focus (Fcitx5 hangs).
 fn stock_interrupt_wanted(
     untokened: bool,
-    composing: bool,
+    nothing_to_interrupt: bool,
     ime: Option<&egui::output::IMEOutput>,
 ) -> bool {
     untokened
-        && composing
+        && !nothing_to_interrupt
         && ime.is_some_and(|ime| ime.should_interrupt_composition && ime.reset_request.is_none())
 }
 
 #[cfg(test)]
 mod stock_interrupt_tests {
-    use super::{composing_after, stock_interrupt_wanted};
+    use super::{ImeComposition, stock_interrupt_wanted};
+    use winit::event::Ime;
 
     fn interrupting() -> egui::output::IMEOutput {
         let mut ime = egui::output::IMEOutput::new(
@@ -5266,31 +5327,43 @@ mod stock_interrupt_tests {
     }
 
     #[test]
-    fn an_interrupt_with_a_composition_open_is_carried_out() {
-        assert!(stock_interrupt_wanted(true, true, Some(&interrupting())));
-    }
-
-    #[test]
-    fn an_interrupt_with_nothing_composed_is_skipped() {
-        assert!(!stock_interrupt_wanted(true, false, Some(&interrupting())));
+    fn an_interrupt_is_carried_out_unless_nothing_is_composed() {
+        assert!(stock_interrupt_wanted(true, false, Some(&interrupting())));
+        assert!(!stock_interrupt_wanted(true, true, Some(&interrupting())));
     }
 
     #[test]
     fn nothing_without_an_untokened_interrupt_request() {
-        assert!(!stock_interrupt_wanted(false, true, Some(&interrupting())));
-        assert!(!stock_interrupt_wanted(true, true, None));
+        assert!(!stock_interrupt_wanted(false, false, Some(&interrupting())));
+        assert!(!stock_interrupt_wanted(true, false, None));
         let mut quiet = interrupting();
         quiet.should_interrupt_composition = false;
-        assert!(!stock_interrupt_wanted(true, true, Some(&quiet)));
+        assert!(!stock_interrupt_wanted(true, false, Some(&quiet)));
     }
 
     #[test]
-    fn a_composition_is_open_after_a_non_empty_preedit_only() {
-        use winit::event::Ime;
-        assert!(composing_after(&Ime::Preedit("viê".into(), Some((0, 4)))));
-        assert!(!composing_after(&Ime::Preedit(String::new(), None)));
-        assert!(!composing_after(&Ime::Commit("việt".into())));
-        assert!(!composing_after(&Ime::Disabled));
+    fn nothing_is_open_after_a_commit_an_empty_preedit_or_a_disable() {
+        for end in [
+            Ime::Commit("việt".into()),
+            Ime::Preedit(String::new(), None),
+            Ime::Disabled,
+            Ime::Enabled,
+        ] {
+            let mut c = ImeComposition::default();
+            c.on_ime(&Ime::Preedit("viê".into(), Some((0, 4))));
+            assert!(!c.nothing_open(), "a preedit is open");
+            c.on_ime(&end);
+            assert!(c.nothing_open(), "{end:?} leaves a composition open");
+        }
+    }
+
+    #[test]
+    fn an_input_method_that_never_showed_a_preedit_may_compose_out_of_sight() {
+        let mut c = ImeComposition::default();
+        assert!(!c.nothing_open());
+        c.on_ime(&Ime::Commit("đ".into()));
+        c.on_ime(&Ime::Preedit(String::new(), None));
+        assert!(!c.nothing_open());
     }
 }
 
